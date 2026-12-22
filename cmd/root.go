@@ -35,4 +35,5 @@ func init() {
 	rootCmd.AddCommand(restoreCmd)
 	rootCmd.AddCommand(daemonCmd)
 	rootCmd.AddCommand(listCmd)
+	rootCmd.AddCommand(pruneCmd)
 }

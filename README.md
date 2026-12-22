@@ -11,6 +11,12 @@ A lightweight Kubernetes-native tool for backing up and restoring pod filesystem
 
 Kopia handles deduplication, encryption, compression, and retention automatically. The tool wraps the `kopia` CLI so no Kopia knowledge is required.
 
+**Credential rotation:** repositories created with pdbackup 0.0.8 or earlier may have logged the S3 credentials and repository password. Rotate the S3 keys and repository password if those logs may have been exposed.
+
+Every Kopia invocation has a timeout, configurable with `PDBACKUP_KOPIA_TIMEOUT` (Go duration, default `2h`). The daemon exits on a backup failure so Kubernetes can restart it. After a backup pdbackup runs quick maintenance and, by default, full maintenance every 24 hours per daemon process; `PDBACKUP_MAINTENANCE_INTERVAL` changes that interval. The first backup after each process start runs full maintenance. `pdbackup prune` applies the configured retention policy, expires snapshots and runs full maintenance on demand.
+
+Snapshot expiration removes snapshot manifests; storage is reclaimed by full maintenance after Kopia's safety delays, which can take 24 hours or longer and may require subsequent maintenance runs. Configure `PDBACKUP_KOPIA_PASSWORD` and S3 credentials through a Kubernetes Secret.
+
 ## Commands
 
 | Command | Description |
@@ -19,6 +25,7 @@ Kopia handles deduplication, encryption, compression, and retention automaticall
 | `pdbackup restore` | Restore the latest snapshot from S3 (designed for `initContainer`) |
 | `pdbackup daemon` | Run `backup` on a configurable interval (designed for sidecar) |
 | `pdbackup list` | List all snapshots stored in the repository |
+| `pdbackup prune` | Apply retention and run full repository maintenance |
 
 ## Restore modes
 
@@ -50,14 +57,11 @@ By default pdbackup looks for `/etc/pdbackup/config.yaml`. Override the path wit
 s3:
   endpoint: https://s3.example.com   # omit for AWS S3
   bucket: my-backup-bucket
-  access_key: AKIAIOSFODNN7EXAMPLE
-  secret_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
   prefix: my-app                     # repository root inside the bucket
   region: us-east-1
   disable_tls_verify: false          # set true for self-signed certs
 
 kopia:
-  password: a-strong-repository-password
   hostname: my-app                   # stable tag applied to every snapshot
   username: pdbackup                 # stable tag applied to every snapshot
 
@@ -98,6 +102,8 @@ Every YAML key has a corresponding environment variable. When both are set the e
 | `PDBACKUP_KOPIA_PASSWORD` | `kopia.password` | **required** |
 | `PDBACKUP_HOSTNAME` | `kopia.hostname` | `pdbackup` |
 | `PDBACKUP_USERNAME` | `kopia.username` | `pdbackup` |
+| `PDBACKUP_KOPIA_TIMEOUT` | — | `2h` |
+| `PDBACKUP_MAINTENANCE_INTERVAL` | — | `24h` |
 | `PDBACKUP_SOURCE_DIR` | `backup.source_dir` | **required** |
 | `PDBACKUP_BACKUP_INTERVAL` | `backup.interval` | `1h` |
 | `PDBACKUP_RETENTION_KEEP_LATEST` | `backup.retention.keep_latest` | `10` |

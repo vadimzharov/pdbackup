@@ -2,7 +2,9 @@ package kopia
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/vadimzharov/pdbackup/internal/config"
@@ -24,8 +27,9 @@ const (
 )
 
 type Runner struct {
-	cfg     *config.Config
-	events  *k8sevents.Emitter
+	cfg      *config.Config
+	events   *k8sevents.Emitter
+	lastFull time.Time
 }
 
 type snapshotEntry struct {
@@ -60,24 +64,61 @@ func (r *Runner) run(args []string) error {
 	return r.runLevel(args, "info")
 }
 
+// command bounds the lifetime of kopia and its child processes.
+func (r *Runner) command(args []string) (*exec.Cmd, context.CancelFunc, context.Context) {
+	timeout := r.cfg.KopiaTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Hour
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	cmd := exec.CommandContext(ctx, "kopia", args...)
+	cmd.Env = append(os.Environ(), "KOPIA_PASSWORD="+r.cfg.KopiaPassword, "AWS_ACCESS_KEY_ID="+r.cfg.S3AccessKey, "AWS_SECRET_ACCESS_KEY="+r.cfg.S3SecretKey)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 10 * time.Second
+	return cmd, cancel, ctx
+}
+
+func runCommand(cmd *exec.Cmd, ctx context.Context) error {
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return fmt.Errorf("kopia: %w", ctx.Err())
+	}
+	return err
+}
+
 // runLevel is like run but overrides the console log level for this call.
 func (r *Runner) runLevel(args []string, logLevel string) error {
 	allArgs := append(r.baseArgs(logLevel), args...)
-	slog.Info("kopia", "cmd", strings.Join(args, " "))
-	cmd := exec.Command("kopia", allArgs...)
+	slog.Info("kopia", "cmd", strings.Join(redactArgs(args), " "))
+	cmd, cancel, ctx := r.command(allArgs)
+	defer cancel()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return runCommand(cmd, ctx)
+}
+
+func redactArgs(args []string) []string {
+	out := append([]string(nil), args...)
+	for i, arg := range out {
+		name, _, ok := strings.Cut(arg, "=")
+		name = strings.ToLower(name)
+		if ok && strings.HasPrefix(name, "--") && (strings.Contains(name, "password") || strings.Contains(name, "secret") || strings.Contains(name, "key")) {
+			out[i] = strings.SplitN(arg, "=", 2)[0] + "=REDACTED"
+		}
+	}
+	return out
 }
 
 // runCapture runs kopia and captures all output (used when we expect failure).
 func (r *Runner) runCapture(args []string) ([]byte, error) {
 	allArgs := append(r.baseArgs("info"), args...)
 	var buf bytes.Buffer
-	cmd := exec.Command("kopia", allArgs...)
+	cmd, cancel, ctx := r.command(allArgs)
+	defer cancel()
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	err := cmd.Run()
+	err := runCommand(cmd, ctx)
 	return buf.Bytes(), err
 }
 
@@ -85,10 +126,11 @@ func (r *Runner) runCapture(args []string) ([]byte, error) {
 func (r *Runner) runJSON(args []string) ([]byte, error) {
 	allArgs := append(r.baseArgs("info"), args...)
 	var stdout bytes.Buffer
-	cmd := exec.Command("kopia", allArgs...)
+	cmd, cancel, ctx := r.command(allArgs)
+	defer cancel()
 	cmd.Stdout = &stdout
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	if err := runCommand(cmd, ctx); err != nil {
 		return nil, err
 	}
 	return stdout.Bytes(), nil
@@ -97,8 +139,6 @@ func (r *Runner) runJSON(args []string) ([]byte, error) {
 func (r *Runner) s3Args() ([]string, error) {
 	args := []string{
 		"--bucket=" + r.cfg.S3Bucket,
-		"--access-key=" + r.cfg.S3AccessKey,
-		"--secret-access-key=" + r.cfg.S3SecretKey,
 		"--prefix=" + r.cfg.S3Prefix + "/",
 	}
 
@@ -140,7 +180,8 @@ func parseEndpoint(endpoint string) (host string, disableTLS bool, err error) {
 // repoConnectArgs returns flags shared by connect and create.
 func (r *Runner) repoConnectArgs() []string {
 	return []string{
-		"--password=" + r.cfg.KopiaPassword,
+		"--override-hostname=" + r.cfg.KopiaHostname,
+		"--override-username=" + r.cfg.KopiaUsername,
 		"--cache-directory=" + cacheDir,
 		"--no-check-for-updates",
 	}
@@ -179,6 +220,9 @@ func (r *Runner) create() error {
 // Setup connects to an existing repository or initialises a new one on first run.
 func (r *Runner) Setup() error {
 	if err := r.connect(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		slog.Info("no existing repository found, creating new one")
 		if createErr := r.create(); createErr != nil {
 			return fmt.Errorf("connect: %v; create: %w", err, createErr)
@@ -203,15 +247,23 @@ func (r *Runner) setPolicy() error {
 }
 
 // Backup creates a Kopia snapshot of SourceDir and applies the retention policy.
-func (r *Runner) Backup() error {
+func (r *Runner) Backup() (err error) {
+	defer func() {
+		if err != nil {
+			r.events.BackupFailed(r.cfg.SourceDir, err)
+		} else {
+			r.events.BackupSucceeded(r.cfg.SourceDir)
+		}
+	}()
 	if err := r.Setup(); err != nil {
-		err = fmt.Errorf("repository setup: %w", err)
-		r.events.BackupFailed(r.cfg.SourceDir, err)
-		return err
+		return fmt.Errorf("repository setup: %w", err)
+	}
+	if err := r.run([]string{"maintenance", "set", "--owner=me"}); err != nil {
+		return fmt.Errorf("set maintenance owner: %w", err)
 	}
 
 	if err := r.setPolicy(); err != nil {
-		slog.Warn("could not set retention policy", "error", err)
+		return fmt.Errorf("set policy: %w", err)
 	}
 
 	slog.Info("creating snapshot", "source", r.cfg.SourceDir)
@@ -219,16 +271,46 @@ func (r *Runner) Backup() error {
 		"snapshot", "create", r.cfg.SourceDir,
 		"--override-source=" + r.overrideSource(),
 	}); err != nil {
-		err = fmt.Errorf("snapshot create: %w", err)
-		r.events.BackupFailed(r.cfg.SourceDir, err)
-		return err
+		return fmt.Errorf("snapshot create: %w", err)
 	}
 
 	if err := r.run([]string{"snapshot", "expire", "--all", "--delete"}); err != nil {
-		slog.Warn("snapshot expire failed", "error", err)
+		return fmt.Errorf("snapshot expire: %w", err)
+	}
+	if err := r.run([]string{"maintenance", "run"}); err != nil {
+		return fmt.Errorf("quick maintenance: %w", err)
+	}
+	interval := r.cfg.MaintenanceInterval
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+	if r.lastFull.IsZero() || time.Since(r.lastFull) >= interval {
+		if err := r.run([]string{"maintenance", "run", "--full"}); err != nil {
+			return fmt.Errorf("full maintenance: %w", err)
+		}
+		r.lastFull = time.Now()
 	}
 
-	r.events.BackupSucceeded(r.cfg.SourceDir)
+	return nil
+}
+
+// Prune expires snapshots and runs full repository maintenance.
+func (r *Runner) Prune() error {
+	if err := r.connect(); err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	if err := r.run([]string{"maintenance", "set", "--owner=me"}); err != nil {
+		return fmt.Errorf("set maintenance owner: %w", err)
+	}
+	if err := r.setPolicy(); err != nil {
+		return fmt.Errorf("set policy: %w", err)
+	}
+	if err := r.run([]string{"snapshot", "expire", "--all", "--delete"}); err != nil {
+		return fmt.Errorf("expire: %w", err)
+	}
+	if err := r.run([]string{"maintenance", "run", "--full"}); err != nil {
+		return fmt.Errorf("maintenance: %w", err)
+	}
 	return nil
 }
 
