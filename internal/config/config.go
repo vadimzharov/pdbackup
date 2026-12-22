@@ -22,11 +22,11 @@ type Config struct {
 	S3DisableTLSVerify bool
 
 	// Kopia repository settings
-	KopiaPassword       string
-	KopiaHostname       string
-	KopiaUsername       string
-	KopiaTimeout        time.Duration
-	MaintenanceInterval time.Duration
+	KopiaPassword    string
+	KopiaHostname    string
+	KopiaUsername    string
+	KopiaTimeout     time.Duration
+	KopiaDataTimeout time.Duration
 
 	// Backup/Restore paths
 	SourceDir string
@@ -119,7 +119,7 @@ func defaults() *Config {
 		KopiaHostname:       "pdbackup",
 		KopiaUsername:       "pdbackup",
 		KopiaTimeout:        2 * time.Hour,
-		MaintenanceInterval: 24 * time.Hour,
+		KopiaDataTimeout:    24 * time.Hour,
 		BackupInterval:      time.Hour,
 		RetentionKeepLatest: 10,
 	}
@@ -196,12 +196,12 @@ func applyEnv(cfg *Config) error {
 		}
 		cfg.KopiaTimeout = d
 	}
-	if v := os.Getenv("PDBACKUP_MAINTENANCE_INTERVAL"); v != "" {
+	if v := os.Getenv("PDBACKUP_KOPIA_DATA_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil || d <= 0 {
-			return fmt.Errorf("invalid PDBACKUP_MAINTENANCE_INTERVAL %q: must be a positive duration", v)
+			return fmt.Errorf("invalid PDBACKUP_KOPIA_DATA_TIMEOUT %q: must be a positive duration", v)
 		}
-		cfg.MaintenanceInterval = d
+		cfg.KopiaDataTimeout = d
 	}
 
 	setEnvStr(&cfg.SourceDir, "PDBACKUP_SOURCE_DIR")

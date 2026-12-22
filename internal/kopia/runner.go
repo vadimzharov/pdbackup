@@ -27,9 +27,8 @@ const (
 )
 
 type Runner struct {
-	cfg      *config.Config
-	events   *k8sevents.Emitter
-	lastFull time.Time
+	cfg    *config.Config
+	events *k8sevents.Emitter
 }
 
 type snapshotEntry struct {
@@ -70,6 +69,12 @@ func (r *Runner) command(args []string) (*exec.Cmd, context.CancelFunc, context.
 	if timeout <= 0 {
 		timeout = 2 * time.Hour
 	}
+	if isLongRunning(args) {
+		timeout = r.cfg.KopiaDataTimeout
+		if timeout <= 0 {
+			timeout = 24 * time.Hour
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	cmd := exec.CommandContext(ctx, "kopia", args...)
 	cmd.Env = append(os.Environ(), "KOPIA_PASSWORD="+r.cfg.KopiaPassword, "AWS_ACCESS_KEY_ID="+r.cfg.S3AccessKey, "AWS_SECRET_ACCESS_KEY="+r.cfg.S3SecretKey)
@@ -77,6 +82,26 @@ func (r *Runner) command(args []string) (*exec.Cmd, context.CancelFunc, context.
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 10 * time.Second
 	return cmd, cancel, ctx
+}
+
+func isLongRunning(args []string) bool {
+	for i, arg := range args {
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if arg == "restore" || (i+1 < len(args) && arg == "snapshot" && args[i+1] == "create") {
+			return true
+		}
+		if i+1 < len(args) && arg == "maintenance" && args[i+1] == "run" {
+			for _, flag := range args[i+2:] {
+				if flag == "--full" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return false
 }
 
 func runCommand(cmd *exec.Cmd, ctx context.Context) error {
@@ -100,11 +125,21 @@ func (r *Runner) runLevel(args []string, logLevel string) error {
 
 func redactArgs(args []string) []string {
 	out := append([]string(nil), args...)
+	redactNext := false
 	for i, arg := range out {
+		if redactNext {
+			out[i] = "REDACTED"
+			redactNext = false
+			continue
+		}
 		name, _, ok := strings.Cut(arg, "=")
 		name = strings.ToLower(name)
-		if ok && strings.HasPrefix(name, "--") && (strings.Contains(name, "password") || strings.Contains(name, "secret") || strings.Contains(name, "key")) {
-			out[i] = strings.SplitN(arg, "=", 2)[0] + "=REDACTED"
+		if strings.HasPrefix(name, "--") && (strings.Contains(name, "password") || strings.Contains(name, "secret") || strings.Contains(name, "key")) {
+			if ok {
+				out[i] = strings.SplitN(arg, "=", 2)[0] + "=REDACTED"
+			} else {
+				redactNext = true
+			}
 		}
 	}
 	return out
@@ -258,12 +293,8 @@ func (r *Runner) Backup() (err error) {
 	if err := r.Setup(); err != nil {
 		return fmt.Errorf("repository setup: %w", err)
 	}
-	if err := r.run([]string{"maintenance", "set", "--owner=me"}); err != nil {
-		return fmt.Errorf("set maintenance owner: %w", err)
-	}
-
 	if err := r.setPolicy(); err != nil {
-		return fmt.Errorf("set policy: %w", err)
+		slog.Warn("could not set retention policy", "error", err)
 	}
 
 	slog.Info("creating snapshot", "source", r.cfg.SourceDir)
@@ -275,32 +306,43 @@ func (r *Runner) Backup() (err error) {
 	}
 
 	if err := r.run([]string{"snapshot", "expire", "--all", "--delete"}); err != nil {
-		return fmt.Errorf("snapshot expire: %w", err)
+		slog.Warn("snapshot expire failed", "error", err)
 	}
-	if err := r.run([]string{"maintenance", "run"}); err != nil {
-		return fmt.Errorf("quick maintenance: %w", err)
-	}
-	interval := r.cfg.MaintenanceInterval
-	if interval <= 0 {
-		interval = 24 * time.Hour
-	}
-	if r.lastFull.IsZero() || time.Since(r.lastFull) >= interval {
-		if err := r.run([]string{"maintenance", "run", "--full"}); err != nil {
-			return fmt.Errorf("full maintenance: %w", err)
-		}
-		r.lastFull = time.Now()
+	if err := r.quickMaintenanceIfOwner(); err != nil {
+		slog.Warn("quick maintenance failed", "error", err)
 	}
 
 	return nil
 }
 
+// quickMaintenanceIfOwner leaves ownership unchanged and skips other clients.
+func (r *Runner) quickMaintenanceIfOwner() error {
+	out, err := r.runJSON([]string{"maintenance", "info", "--json"})
+	if err != nil {
+		return fmt.Errorf("read maintenance owner: %w", err)
+	}
+	var info struct {
+		Owner string `json:"owner"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil {
+		return fmt.Errorf("parse maintenance info: %w", err)
+	}
+	if info.Owner != r.cfg.KopiaUsername+"@"+r.cfg.KopiaHostname {
+		slog.Info("skipping quick maintenance; repository is owned by another identity", "owner", info.Owner)
+		return nil
+	}
+	return r.run([]string{"maintenance", "run"})
+}
+
 // Prune expires snapshots and runs full repository maintenance.
-func (r *Runner) Prune() error {
+func (r *Runner) Prune(claimMaintenance bool) error {
 	if err := r.connect(); err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
-	if err := r.run([]string{"maintenance", "set", "--owner=me"}); err != nil {
-		return fmt.Errorf("set maintenance owner: %w", err)
+	if claimMaintenance {
+		if err := r.run([]string{"maintenance", "set", "--owner=me"}); err != nil {
+			return fmt.Errorf("set maintenance owner: %w", err)
+		}
 	}
 	if err := r.setPolicy(); err != nil {
 		return fmt.Errorf("set policy: %w", err)

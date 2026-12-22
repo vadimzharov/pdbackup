@@ -13,7 +13,9 @@ Kopia handles deduplication, encryption, compression, and retention automaticall
 
 **Credential rotation:** repositories created with pdbackup 0.0.8 or earlier may have logged the S3 credentials and repository password. Rotate the S3 keys and repository password if those logs may have been exposed.
 
-Every Kopia invocation has a timeout, configurable with `PDBACKUP_KOPIA_TIMEOUT` (Go duration, default `2h`). The daemon exits on a backup failure so Kubernetes can restart it. After a backup pdbackup runs quick maintenance and, by default, full maintenance every 24 hours per daemon process; `PDBACKUP_MAINTENANCE_INTERVAL` changes that interval. The first backup after each process start runs full maintenance. `pdbackup prune` applies the configured retention policy, expires snapshots and runs full maintenance on demand.
+Kopia commands have timeouts expressed as Go durations: `PDBACKUP_KOPIA_TIMEOUT` defaults to `2h` for ordinary commands, while `PDBACKUP_KOPIA_DATA_TIMEOUT` defaults to `24h` for snapshot creation, restore, and full maintenance. Set the latter high enough for large transfers. Automatic maintenance invoked within another Kopia command shares that command's timeout. A restore that times out after it starts fails even when `PDBACKUP_FORCE_RESTORE` is false, and may leave a partially restored target. The daemon exits when repository setup or snapshot creation fails; policy, expiration, and maintenance failures are logged as warnings.
+
+Kopia runs scheduled maintenance automatically when the configured repository identity is the maintenance owner. After each backup, pdbackup also runs quick maintenance if this identity is the owner. New repositories use the stable `PDBACKUP_USERNAME` and `PDBACKUP_HOSTNAME` identity. Existing repositories created by older versions may have a different owner: after ensuring no other client should own maintenance, run `pdbackup prune --claim-maintenance` once to transfer ownership to the configured identity. The command also applies retention, expires snapshots, and runs full maintenance. Subsequent `pdbackup prune` calls do not change ownership. Automatic full maintenance follows Kopia's repository schedule (24 hours by default), which survives process restarts.
 
 Snapshot expiration removes snapshot manifests; storage is reclaimed by full maintenance after Kopia's safety delays, which can take 24 hours or longer and may require subsequent maintenance runs. Configure `PDBACKUP_KOPIA_PASSWORD` and S3 credentials through a Kubernetes Secret.
 
@@ -103,7 +105,7 @@ Every YAML key has a corresponding environment variable. When both are set the e
 | `PDBACKUP_HOSTNAME` | `kopia.hostname` | `pdbackup` |
 | `PDBACKUP_USERNAME` | `kopia.username` | `pdbackup` |
 | `PDBACKUP_KOPIA_TIMEOUT` | — | `2h` |
-| `PDBACKUP_MAINTENANCE_INTERVAL` | — | `24h` |
+| `PDBACKUP_KOPIA_DATA_TIMEOUT` | — | `24h` |
 | `PDBACKUP_SOURCE_DIR` | `backup.source_dir` | **required** |
 | `PDBACKUP_BACKUP_INTERVAL` | `backup.interval` | `1h` |
 | `PDBACKUP_RETENTION_KEEP_LATEST` | `backup.retention.keep_latest` | `10` |

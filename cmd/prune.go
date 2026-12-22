@@ -17,6 +17,14 @@ var pruneCmd = &cobra.Command{
 		if err := cfg.ValidateForList(); err != nil {
 			return err
 		}
-		return kopia.New(cfg).Prune()
+		claim, err := cmd.Flags().GetBool("claim-maintenance")
+		if err != nil {
+			return err
+		}
+		return kopia.New(cfg).Prune(claim)
 	},
+}
+
+func init() {
+	pruneCmd.Flags().Bool("claim-maintenance", false, "Transfer maintenance ownership to the configured identity")
 }
