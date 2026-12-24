@@ -94,7 +94,7 @@ The emitter is held by `Runner` and called at the end of `Backup()` and `Restore
 ### Kopia CLI flags (v0.18.2)
 
 - `--cache-directory` and `--no-check-for-updates` are per-command flags on `repository connect/create`, **not** global flags.
-- There is no `--override-hostname` / `--override-username` on `repository connect/create` in v0.18.2 — use `--override-source` on `snapshot create` instead.
+- `--override-hostname` / `--override-username` are hidden flags on `repository connect/create` in v0.18.2; they establish the stable repository identity. `--override-source` independently sets the snapshot source.
 - `snapshot list` has no `--host` / `--user` filter flags — use `--all` and filter the JSON output in Go.
 - `kopia restore <snapshot-id> <target-path>` is the correct restore syntax (not `kopia snapshot restore`).
 
